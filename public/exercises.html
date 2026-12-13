@@ -218,7 +218,14 @@
       event.stopPropagation();
       if (!confirm('Delete this exercise? This cannot be undone.')) return;
       fetch(`/api/exercises/${id}`, { method: 'DELETE' })
-        .then(() => loadExercises());
+        .then(async res => {
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            alert(data.error || 'Could not delete this exercise');
+            return;
+          }
+          loadExercises();
+        });
     }
 
     function fillForm(data) {

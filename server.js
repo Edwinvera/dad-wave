@@ -73,6 +73,11 @@ db.exec(`
 `);
 
 app.use(express.json());
+
+// True if value is a real number (or numeric string) that is 0 or more
+function isValidNumber(value) {
+  return value !== null && value !== '' && Number.isFinite(Number(value)) && Number(value) >= 0;
+}
 app.use(express.static('public'));
 
 // ─── EXERCISES ───────────────────────────────────────────────
@@ -96,6 +101,14 @@ app.post('/api/exercises', (req, res) => {
 });
 
 app.delete('/api/exercises/:id', (req, res) => {
+  const usage = db.prepare(
+    'SELECT COUNT(*) as count FROM workout_exercises WHERE exercise_id = ?'
+  ).get(req.params.id);
+  if (usage.count > 0) {
+    return res.status(409).json({
+      error: `This exercise is used in ${usage.count} workout${usage.count === 1 ? '' : 's'}. Remove it from those workouts first.`
+    });
+  }
   db.prepare('DELETE FROM exercises WHERE id = ?').run(req.params.id);
   res.json({ success: true });
 });
@@ -108,8 +121,8 @@ app.get('/api/workouts', (req, res) => {
   let query = 'SELECT * FROM workouts WHERE 1=1';
   const params = [];
 
-  if (year) { query += ' AND strftime("%Y", performed_at) = ?'; params.push(year); }
-  if (month) { query += ' AND strftime("%m", performed_at) = ?'; params.push(month.padStart(2, '0')); }
+  if (year) { query += " AND strftime('%Y', performed_at) = ?"; params.push(year); }
+  if (month) { query += " AND strftime('%m', performed_at) = ?"; params.push(month.padStart(2, '0')); }
   if (date) { query += ' AND date(performed_at) = ?'; params.push(date); }
 
   query += ' ORDER BY performed_at DESC';
@@ -167,7 +180,8 @@ app.post('/api/workouts', (req, res) => {
 
 // Update a workout
 app.put('/api/workouts/:id', (req, res) => {
-  const { title, subtitle, performed_at } = req.body;
+  const { title, subtitle, performed_at } = req.body || {};
+  if (!title || !performed_at) return res.status(400).json({ error: 'Title and date are required' });
   db.prepare(
     'UPDATE workouts SET title = ?, subtitle = ?, performed_at = ? WHERE id = ?'
   ).run(title, subtitle || null, performed_at, req.params.id);
@@ -217,11 +231,17 @@ app.delete('/api/workout-exercises/:id', (req, res) => {
 
 // Add a set
 app.post('/api/sets', (req, res) => {
-  const { workout_exercise_id, set_number, weight, reps, notes } = req.body;
+  const { workout_exercise_id, weight, reps, notes } = req.body || {};
 
-  if (!workout_exercise_id || !set_number || weight === undefined || reps === undefined) {
-    return res.status(400).json({ error: 'All fields are required' });
+  if (!workout_exercise_id || !isValidNumber(weight) || !isValidNumber(reps)) {
+    return res.status(400).json({ error: 'Exercise, weight and reps are required, and weight/reps must be numbers of 0 or more' });
   }
+
+  // Always number the new set after the highest existing one, so numbers never repeat
+  const { maxSet } = db.prepare(
+    'SELECT COALESCE(MAX(set_number), 0) as maxSet FROM sets WHERE workout_exercise_id = ?'
+  ).get(workout_exercise_id);
+  const set_number = maxSet + 1;
 
   const result = db.prepare(
     'INSERT INTO sets (workout_exercise_id, set_number, weight, reps, notes) VALUES (?, ?, ?, ?, ?)'
@@ -232,7 +252,10 @@ app.post('/api/sets', (req, res) => {
 
 // Update a set
 app.put('/api/sets/:id', (req, res) => {
-  const { weight, reps, notes } = req.body;
+  const { weight, reps, notes } = req.body || {};
+  if (!isValidNumber(weight) || !isValidNumber(reps)) {
+    return res.status(400).json({ error: 'Weight and reps must be numbers of 0 or more' });
+  }
   db.prepare(
     'UPDATE sets SET weight = ?, reps = ?, notes = ? WHERE id = ?'
   ).run(weight, reps, notes || null, req.params.id);
@@ -241,7 +264,19 @@ app.put('/api/sets/:id', (req, res) => {
 
 // Delete a set
 app.delete('/api/sets/:id', (req, res) => {
-  db.prepare('DELETE FROM sets WHERE id = ?').run(req.params.id);
+  const set = db.prepare('SELECT workout_exercise_id FROM sets WHERE id = ?').get(req.params.id);
+  if (!set) return res.status(404).json({ error: 'Set not found' });
+
+  // Delete, then renumber the remaining sets 1, 2, 3... so the database matches the screen
+  const deleteAndRenumber = db.transaction(() => {
+    db.prepare('DELETE FROM sets WHERE id = ?').run(req.params.id);
+    const remaining = db.prepare(
+      'SELECT id FROM sets WHERE workout_exercise_id = ? ORDER BY set_number ASC'
+    ).all(set.workout_exercise_id);
+    const renumber = db.prepare('UPDATE sets SET set_number = ? WHERE id = ?');
+    remaining.forEach((s, i) => renumber.run(i + 1, s.id));
+  });
+  deleteAndRenumber();
   res.json({ success: true });
 });
 
@@ -548,19 +583,41 @@ app.get('/api/recommendation/:exercise_id', (req, res) => {
     });
   }
 
+  const user = db.prepare('SELECT preferred_unit FROM users LIMIT 1').get();
+  const unit = user ? user.preferred_unit : 'lbs';
+
   let recommendedWeight = lastSession.weight;
   let message = '';
 
   if (lastSession.reps >= exercise.rep_range_max) {
     recommendedWeight = lastSession.weight + exercise.weight_increment;
-    message = `Last session: ${lastSession.weight} lbs × ${lastSession.reps} reps. You hit the top of your rep range — increase to ${recommendedWeight} lbs next session.`;
+    message = `Last session: ${lastSession.weight} ${unit} × ${lastSession.reps} reps. You hit the top of your rep range — increase to ${recommendedWeight} ${unit} next session.`;
   } else if (lastSession.reps >= exercise.rep_range_min) {
-    message = `Last session: ${lastSession.weight} lbs × ${lastSession.reps} reps. You're within your target range — stick with ${recommendedWeight} lbs and aim for more reps.`;
+    message = `Last session: ${lastSession.weight} ${unit} × ${lastSession.reps} reps. You're within your target range — stick with ${recommendedWeight} ${unit} and aim for more reps.`;
   } else {
-    message = `Last session: ${lastSession.weight} lbs × ${lastSession.reps} reps. You fell below your target range — stay at ${recommendedWeight} lbs and focus on hitting ${exercise.rep_range_min} reps.`;
+    message = `Last session: ${lastSession.weight} ${unit} × ${lastSession.reps} reps. You fell below your target range — stay at ${recommendedWeight} ${unit} and focus on hitting ${exercise.rep_range_min} reps.`;
   }
 
   res.json({ recommendedWeight, message });
+});
+
+// ─── ERROR HANDLING ───────────────────────────────────────────
+// Catches anything that throws above. Logs the details for you,
+// but only sends a plain message to the browser (no stack traces).
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'Not found' });
+});
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON' });
+  }
+  if (err.code && err.code.startsWith('SQLITE_CONSTRAINT')) {
+    return res.status(400).json({ error: 'That request refers to something that does not exist or is missing required data' });
+  }
+  res.status(500).json({ error: 'Something went wrong' });
 });
 
 // ─── START SERVER ─────────────────────────────────────────────
