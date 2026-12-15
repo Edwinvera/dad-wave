@@ -47,7 +47,7 @@ the database refuses to return anyone else's rows.
 ## Steps
 Each step is a small commit you can review.
 
-- [ ] **1.1 Setup:** create the `dad-wave-dev` project, install the Supabase command-line tool, add `.env.example`, write ADR-001 ("Why Supabase + Express")
+- [x] **1.1 Setup:** create the `dad-wave-dev` project, install the Supabase command-line tool, add `.env.example`, write ADR-001 ("Why Supabase + Express")
 - [ ] **1.2 Schema as migrations:** versioned SQL files in `supabase/migrations/`
 - [ ] **1.3 Row-level security** on every table
 - [ ] **1.4 Seed script** (`npm run seed`): 3 fake athletes, ~2 years of training, plus edge cases
